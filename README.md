@@ -5,7 +5,8 @@ Historical comparative QA for the DataGEMS language use case (Thematic Search). 
 | Step | Service | Path |
 |------|---------|------|
 | Disambiguate | [dg-query-disambiguation](https://github.com/datagems-eosc/dg-query-disambiguation) | `POST /query_disambiguation/language` |
-| Extend / decompose / NLG | [in-dataset-discovery](https://github.com/datagems-eosc/in-dataset-discovery) | `POST /extendKnowledge`, `/decompose`, `/nlgEvaluate` |
+| Decompose | [dg-query-decomposition](https://github.com/datagems-eosc/dg-query-decomposition) | `POST /query_decomposition` |
+| Extend / NLG | [in-dataset-discovery](https://github.com/datagems-eosc/in-dataset-discovery) | `POST /extendKnowledge`, `/nlgEvaluate` |
 | Retrieve / features | [Cross-Dataset Discovery](https://datagems-eosc.github.io/cross-dataset-discovery-docs/latest/api-overview/) | `POST /search/`, `/corpus-analysis-search/` |
 
 Dev hosts: `https://datagems-dev.scayle.es/{language-pilot,query-disambiguation,in-dataset-discovery,…}`. Architecture (step → API): [`ARCHITECTURE.md`](ARCHITECTURE.md). Full curl catalog: [`API.md`](API.md). Live pilot **`0.1.31`**.
@@ -54,7 +55,7 @@ Each pipeline node also has its own endpoint. It runs from the start through tha
 | POST | `/steps/disambiguate` | `disambiguate` → query-disambiguation |
 | POST | `/steps/extend-knowledge` | `extend_knowledge` → in-dataset-discovery |
 | POST | `/steps/generate-subquestions` | `generate_subquestions` (from IDD extend payload) |
-| POST | `/steps/decompose` | `decompose` → in-dataset-discovery |
+| POST | `/steps/decompose` | `decompose` → dg-query-decomposition (local QDMR fallback) |
 | POST | `/steps/retrieve` | `retrieve_slices` → Cross-Dataset Discovery |
 | POST | `/steps/features` | `compute_features` → Cross-Dataset Discovery |
 | POST | `/steps/synthesize` | `synthesize` (local) |

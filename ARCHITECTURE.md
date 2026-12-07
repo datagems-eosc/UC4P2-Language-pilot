@@ -13,7 +13,8 @@ Curl catalog: [`API.md`](API.md) · Overview: [`README.md`](README.md)
 |------|----------------|--------------|
 | Orchestrator + UI | [UC4P2-Language-pilot](https://github.com/datagems-eosc/UC4P2-Language-pilot) | `https://datagems-dev.scayle.es/language-pilot` |
 | Query disambiguation | [dg-query-disambiguation](https://github.com/datagems-eosc/dg-query-disambiguation) | `https://datagems-dev.scayle.es/query-disambiguation` |
-| Question tools (extend / decompose / NLG) | [in-dataset-discovery](https://github.com/datagems-eosc/in-dataset-discovery) | `https://datagems-dev.scayle.es/in-dataset-discovery` |
+| Query decomposition | [dg-query-decomposition](https://github.com/datagems-eosc/dg-query-decomposition) | `https://datagems-dev.scayle.es/query-decomposition` (env `QUERY_DECOMPOSITION_URL`) |
+| Question tools (extend / NLG) | [in-dataset-discovery](https://github.com/datagems-eosc/in-dataset-discovery) | `https://datagems-dev.scayle.es/in-dataset-discovery` |
 | Retrieval + corpus features | Cross-Dataset Discovery | `https://datagems-dev.scayle.es/cross-dataset-discovery` (env `CROSS_DATASET_DISCOVERY_URL`) |
 | Auth | DataGEMS AAI (Keycloak) | `…/oauth/realms/dev/protocol/openid-connect/token` |
 | GitOps deploy | [UC4P2-Language-pilot-deployment-dev](https://github.com/datagems-eosc/UC4P2-Language-pilot-deployment-dev) | image bump on `main` |
@@ -41,7 +42,7 @@ flowchart TD
   E --> IDD1["in-dataset-discovery<br/>POST …/extendKnowledge"]
   E --> G["4 generate_subquestions<br/>local from IDD extend payload"]
   G --> Dec["5 decompose"]
-  Dec --> IDD2["in-dataset-discovery<br/>POST …/decompose"]
+  Dec --> QDec["dg-query-decomposition<br/>POST …/query_decomposition"]
   Dec --> Ret["6 retrieve_slices"]
   Ret --> CDD1["Cross-Dataset Discovery<br/>POST …/search/ per slice"]
   Ret --> Feat["7 compute_features"]
@@ -61,7 +62,7 @@ flowchart TD
 | 2 | `disambiguate` | `POST /steps/disambiguate` | **QD** `POST /query_disambiguation/language` | Local comparative gate / slices |
 | 3 | `extend_knowledge` | `POST /steps/extend-knowledge` | **IDD** `POST /extendKnowledge` (when `USE_IN_DATASET_DISCOVERY`) | Local knowledge-extension expander |
 | 4 | `generate_subquestions` | `POST /steps/generate-subquestions` | *(none — maps IDD extend facets/lemmas, or local)* | Local sub-question builder |
-| 5 | `decompose` | `POST /steps/decompose` | **IDD** `POST /decompose` | Local QDMR / DSPy (`decompose_mode`: `few-shot` / `cot` / `predict`) |
+| 5 | `decompose` | `POST /steps/decompose` | **QDec** `POST /query_decomposition` (slice labels sent as context hints) | Local QDMR / DSPy (`decompose_mode`: `few-shot` / `cot` / `predict`) when the service is off, unreachable or returns `degraded` |
 | 6 | `retrieve_slices` | `POST /steps/retrieve` | **CDD** `POST /search/` once per comparison slice | Error recorded; no substitute search service |
 | 7 | `compute_features` | `POST /steps/features` | **CDD** `POST /corpus-analysis-search/` | Soft-fail → local KWIC / collocations on passages |
 | 8 | `synthesize` | `POST /steps/synthesize` | *(none — local LLM over `passages`)* | — |
@@ -74,8 +75,8 @@ Full gateway URLs on Scayle (dev):
 |----------|----------------|
 | Query disambiguation | `POST https://datagems-dev.scayle.es/query-disambiguation/query_disambiguation/language` |
 | In-dataset discovery | `POST https://datagems-dev.scayle.es/in-dataset-discovery/extendKnowledge` |
-| | `POST https://datagems-dev.scayle.es/in-dataset-discovery/decompose` |
 | | `POST https://datagems-dev.scayle.es/in-dataset-discovery/nlgEvaluate` |
+| Query decomposition | `POST https://datagems-dev.scayle.es/query-decomposition/query_decomposition` |
 | Cross-Dataset Discovery | `POST {CROSS_DATASET_DISCOVERY_URL}/search/` |
 | | `POST {CROSS_DATASET_DISCOVERY_URL}/corpus-analysis-search/` |
 
@@ -87,7 +88,7 @@ Full gateway URLs on Scayle (dev):
 |------|-------------|---------|
 | QD `/query_disambiguation/language` | `disambiguate` | Temporal / descriptive slices, concept, `comparison_type`, archive proceed/reject |
 | IDD `/extendKnowledge` | `extend_knowledge` (+ feeds `generate_subquestions`) | Thematic facets, per-slice lemmas, optional extension questions |
-| IDD `/decompose` | `decompose` | QDMR-style plan across comparison slices |
+| QDec `/query_decomposition` | `decompose` | Validated plan: one self-contained sub-question per slice + compare step |
 | CDD `/search/` | `retrieve_slices` | Hybrid search restricted to language corpora (EncycNet, KP, Diderot, Wikipedia) |
 | CDD `/corpus-analysis-search/` | `compute_features` | Comparative corpus features (soft-fail OK) |
 | IDD `/nlgEvaluate` | `evaluate_answer` | Exact gold match by `query_id` / question + NLG metrics |
@@ -112,7 +113,10 @@ The tree drawer lists **all** benchmark questions (`Question_ID` / `Subquestion_
 | Variable | Effect |
 |----------|--------|
 | `QUERY_DISAMBIGUATION_URL` | QD base (default Scayle query-disambiguation) |
-| `USE_IN_DATASET_DISCOVERY` | `1`/`true` → IDD for extend / decompose / NLG |
+| `USE_IN_DATASET_DISCOVERY` | `1`/`true` → IDD for extend / NLG |
+| `USE_QUERY_DECOMPOSITION` | `1`/`0` forces remote decomposition on/off; unset → on when `QUERY_DECOMPOSITION_URL` or `USE_IN_DATASET_DISCOVERY` is set |
+| `QUERY_DECOMPOSITION_URL` | dg-query-decomposition base |
+| `QUERY_DECOMPOSITION_TOKEN` | optional explicit Bearer token (else OIDC password grant) |
 | `IN_DATASET_DISCOVERY_URL` | IDD base |
 | `CROSS_DATASET_DISCOVERY_URL` | CDD base |
 | `DG_USERNAME` / `DG_PASSWORD` | OIDC password grant for outbound Bearer tokens |

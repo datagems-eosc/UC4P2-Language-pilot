@@ -11,12 +11,12 @@ Step → service diagram: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |------------|--------------|
 | `disambiguate` | `POST /query-disambiguation/query_disambiguation/language` (section F) |
 | `extend_knowledge` | `POST /in-dataset-discovery/extendKnowledge` (section G) |
-| `decompose` | `POST /in-dataset-discovery/decompose` (section G) |
+| `decompose` | `POST /query-decomposition/query_decomposition` (section G1) |
 | `evaluate_answer` | `POST /in-dataset-discovery/nlgEvaluate` (section G) |
 | `retrieve_slices` | Cross-Dataset Discovery `POST /search/` (section E) |
 | `compute_features` | Cross-Dataset Discovery `POST /corpus-analysis-search/` (section E) |
 
-`route`, `generate_subquestions`, `synthesize`, and `export_benchmark` stay local in the pilot. Env: `QUERY_DISAMBIGUATION_URL`, `USE_IN_DATASET_DISCOVERY=1`, `IN_DATASET_DISCOVERY_URL`, `CROSS_DATASET_DISCOVERY_URL`. On QD/IDD outage the pilot keeps a local fallback.
+`route`, `generate_subquestions`, `synthesize`, and `export_benchmark` stay local in the pilot. Env: `QUERY_DISAMBIGUATION_URL`, `USE_IN_DATASET_DISCOVERY=1`, `IN_DATASET_DISCOVERY_URL`, `QUERY_DECOMPOSITION_URL`, `CROSS_DATASET_DISCOVERY_URL`. On QD/IDD/decomposition outage the pilot keeps a local fallback.
 
 **Not used by the pilot (do not call these for UC4P2):**
 
@@ -24,7 +24,7 @@ Step → service diagram: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 |------|-----|
 | `POST /language-pilot/compare` | Deprecated alias of `/ThematicExploration` (still mounted, do not use) |
 | `POST /query-disambiguation/query_disambiguation` (and `/openai`, `/scayle`, `/query_disambiguation4ap`) | General / AP QD APIs — pilot uses **`/query_disambiguation/language` only** |
-| IDD `/explore`, `/text2sql`, `/text2geo`, `/linguisticFeatures`, … | Other IDD products — pilot uses **`/extendKnowledge`**, **`/decompose`**, **`/nlgEvaluate` only** |
+| IDD `/explore`, `/text2sql`, `/text2geo`, `/linguisticFeatures`, … | Other IDD products — pilot uses **`/extendKnowledge`**, **`/nlgEvaluate` only** (IDD no longer serves `/decompose`) |
 
 **Example question (v2 parent `Question_ID` `9`):** `How does the definition of a valid marriage shift over time in the Western hemisphere?`
 
@@ -456,8 +456,8 @@ curl -sS -X POST https://datagems-dev.scayle.es/language-pilot/steps/generate-su
 
 - Method / URL: `POST https://datagems-dev.scayle.es/language-pilot/steps/decompose`
 - Stops after: `decompose`
-- Upstream: in-dataset-discovery `POST /decompose` when `USE_IN_DATASET_DISCOVERY=1` (section G). Local QDMR (`decompose_mode`) is the fallback.
-- Look at: `qdmr` sub-questions; `decompose_mode` (`idd` when remote)
+- Upstream: dg-query-decomposition `POST /query_decomposition` (section G1) when `USE_QUERY_DECOMPOSITION` / `QUERY_DECOMPOSITION_URL` / `USE_IN_DATASET_DISCOVERY` is set. Local QDMR (`decompose_mode`) is the fallback when the service is unreachable or returns `degraded: true`.
+- Look at: `qdmr` sub-questions; `decompose_mode` (`query-decomposition` when remote)
 - Script: `scripts/dev/14-steps-decompose.sh`
 
 **Standard curl**
@@ -823,31 +823,26 @@ curl -sS -X POST https://datagems-dev.scayle.es/query-disambiguation/query_disam
 
 ## G. In-dataset-discovery (question tools used by UC4P2)
 
-Used by language-pilot `extend_knowledge`, `decompose`, and `evaluate_answer` when `USE_IN_DATASET_DISCOVERY=1`. Tools live under `src/agents/tools/` in [in-dataset-discovery](https://github.com/datagems-eosc/in-dataset-discovery); router: `src/app/routers/language.py`.
+Used by language-pilot `extend_knowledge` and `evaluate_answer` when `USE_IN_DATASET_DISCOVERY=1`. Tools live under `src/agents/tools/` in [in-dataset-discovery](https://github.com/datagems-eosc/in-dataset-discovery); router: `src/app/routers/language.py`.
 
-**UC4P2 uses only** the three routes below. Ignore other IDD paths (`/explore`, `/text2sql`, `/text2geo`, `/linguisticFeatures`, …) for this pilot.
+**UC4P2 uses only** the two routes below. Ignore other IDD paths (`/explore`, `/text2sql`, `/text2geo`, `/linguisticFeatures`, …) for this pilot.
 
 | Method / path | Pilot step | Body |
 |---------------|------------|------|
 | `POST /extendKnowledge` | `extend_knowledge` | `question`, optional `concept`, `slices` |
-| `POST /decompose` | `decompose` | `question`, optional `concept`, `slices` |
 | `POST /nlgEvaluate` | `evaluate_answer` | `question`, `answer`, optional `query_id`, `ground_truth` |
 
 Parent gold for remote NLG: IDD `data/nlg/pilot2_nlg_gold.v2.json` (not the full pilot benchmark). Base: `https://datagems-dev.scayle.es/in-dataset-discovery`. Health: `GET …/health`. Auth: Bearer (same Keycloak token as the pilot).
 
-### G1. Decompose
+### G1. Decompose (dg-query-decomposition, not IDD)
+
+Decomposition is served by [dg-query-decomposition](https://github.com/datagems-eosc/dg-query-decomposition), base `https://datagems-dev.scayle.es/query-decomposition` (in-cluster `http://dg-query-decomposition:8080`). The pilot sends its slice labels in `context.hints` so each retrieve step repeats the label the retriever matches on, and uses `result.steps[].instruction` as `qdmr`.
 
 ```bash
-curl -sS -X POST https://datagems-dev.scayle.es/in-dataset-discovery/decompose \
-  -H "Authorization: Bearer $(curl -sS --location 'https://datagems-dev.scayle.es/oauth/realms/dev/protocol/openid-connect/token' \
-        --header 'Content-Type: application/x-www-form-urlencoded' \
-        --data-urlencode 'grant_type=password' \
-        --data-urlencode 'client_id=swagger-client' \
-        --data-urlencode 'username=dg-user-1' \
-        --data-urlencode 'password=dg-user-1' \
-        --data-urlencode 'scope=openid datagems offline_access' | jq -r '.access_token')" \
+curl -sS -X POST https://datagems-dev.scayle.es/query-decomposition/query_decomposition \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"question": "How does the definition of a valid marriage shift over time in the Western hemisphere?"}'
+  -d '{"query": "How did a marriage look like in the 1800s compared to now?", "context": {"hints": "Comparison slices: 1800s (English); present (English). Ask one self-contained retrieve sub-question per slice that contains the slice label verbatim, then one final step comparing them."}}'
 ```
 
 ### G2. Extend knowledge
