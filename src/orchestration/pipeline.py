@@ -7,6 +7,7 @@ Retrieval goes through Cross-Dataset Discovery, one search per slice.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from typing import Any
 
@@ -30,6 +31,12 @@ from src.orchestration.idd_client import (
     InDatasetDiscoveryError,
     use_in_dataset_discovery,
 )
+from src.orchestration.qd_client import (
+    QueryDecompositionClient,
+    QueryDecompositionError,
+    instructions_from_result,
+    use_query_decomposition,
+)
 from src.orchestration.slice_executor import RetrievalAPIError
 from src.retrieval.corpora import corpus_name_for_id, dataset_ids_for_slice
 from src.retrieval.multi_slice_retriever import (
@@ -41,6 +48,8 @@ from src.schemas.benchmark import BenchmarkOutput, Citation
 from src.schemas.concept import extract_concept
 from src.schemas.slice import ComparisonSlice, ParsedQueryIntent, parse_query_intent, slices_from_disambiguation
 from src.schemas.state import PipelineState
+
+_log = logging.getLogger(__name__)
 
 
 def _slices_payload(slices: list[ComparisonSlice]) -> list[dict[str, Any]]:
@@ -193,6 +202,7 @@ class HistoricalQAOrchestrator(dspy.Module):
         idd_client: InDatasetDiscoveryClient | None = None,
         llm_model: str | None = None,
         judge_llm_model: str | None = None,
+        qd_client: QueryDecompositionClient | None = None,
     ):
         super().__init__()
         self.disambiguation_client = disambiguation_client or QueryDisambiguationClient()
@@ -208,6 +218,12 @@ class HistoricalQAOrchestrator(dspy.Module):
         else:
             self.idd_client = None
         self._idd_extend: dict[str, Any] | None = None
+        if qd_client is not None:
+            self.qd_client: QueryDecompositionClient | None = qd_client
+        elif use_query_decomposition():
+            self.qd_client = QueryDecompositionClient()
+        else:
+            self.qd_client = None
 
     def resolve(self, question: str, query_id: str | None = None) -> PipelineState:
         """Trust the query-disambiguation language API; local gate only on outage."""
@@ -332,28 +348,21 @@ class HistoricalQAOrchestrator(dspy.Module):
         intent = state.intent
         assert intent is not None
         context = intent.target_concept or "the subject"
-        if self.idd_client is not None:
+        if self.qd_client is not None:
+            # Remote decomposition is owned by dg-query-decomposition. The local
+            # decomposer below is only the fallback (service down / degraded plan).
             try:
-                remote = self.idd_client.decompose(
+                result = self.qd_client.decompose(
                     state.question,
                     slices=_slices_payload(intent.slices),
                 )
-                concept = str(remote.get("concept") or "").strip()
-                if concept:
-                    intent.target_concept = concept
-                    context = concept
-                qdmr = remote.get("qdmr") or []
-                state.sub_tasks = [
-                    str(item.get("instruction") or "").strip()
-                    for item in qdmr
-                    if isinstance(item, dict) and str(item.get("instruction") or "").strip()
-                ]
-                state.decompose_mode = "idd"
+                state.sub_tasks = instructions_from_result(result)
+                state.decompose_mode = "query-decomposition"
                 state.use_extension_questions = self.use_extension_questions
                 state.status = "decomposed"
                 return state
-            except InDatasetDiscoveryError:
-                pass
+            except QueryDecompositionError as exc:
+                _log.warning("query-decomposition unavailable, using local decomposer: %s", exc)
         state.sub_tasks = decompose_question(
             state.question, intent.slices, context, decompose_mode=self.decompose_mode
         )

@@ -1,4 +1,7 @@
-"""HTTP client for in-dataset-discovery question tools (decompose / extend / NLG)."""
+"""HTTP client for in-dataset-discovery question tools (extend / NLG).
+
+Decomposition is served by dg-query-decomposition, see ``qd_client.py``.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ class InDatasetDiscoveryError(RuntimeError):
 
 
 def use_in_dataset_discovery() -> bool:
-    """True when the pilot should call IDD for extend / decompose / NLG."""
+    """True when the pilot should call IDD for extend / NLG."""
     raw = (os.getenv("USE_IN_DATASET_DISCOVERY") or "").strip().lower()
     if raw in {"0", "false", "no", "off"}:
         return False
@@ -57,7 +60,7 @@ def _post_json(url: str, payload: dict[str, Any], token: str | None, timeout: fl
 
 
 class InDatasetDiscoveryClient:
-    """Client for IDD ``/decompose``, ``/extendKnowledge``, ``/nlgEvaluate``."""
+    """Client for IDD ``/extendKnowledge`` and ``/nlgEvaluate``."""
 
     def __init__(
         self,
@@ -80,22 +83,6 @@ class InDatasetDiscoveryClient:
                     "CROSS_DATASET_DISCOVERY_TOKEN"
                 )
         self.timeout = timeout
-
-    def decompose(
-        self,
-        question: str,
-        *,
-        concept: str | None = None,
-        slices: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"question": question}
-        if concept:
-            payload["concept"] = concept
-        if slices:
-            payload["slices"] = slices
-        return _post_json(
-            f"{self.base_url}/decompose", payload, self.token, self.timeout
-        )
 
     def extend_knowledge(
         self,
