@@ -32,7 +32,7 @@ class FakeQD:
     def __init__(self, result=None, error=None):
         self.result, self.error, self.calls = result, error, []
 
-    def decompose(self, question, *, slices=None, strategy=None, llm_model=None):
+    def decompose(self, question, *, slices=None, concept="", strategy=None, llm_model=None):
         self.calls.append({"question": question, "slices": slices})
         if self.error:
             raise self.error
@@ -92,9 +92,10 @@ def test_use_query_decomposition_flags(monkeypatch):
     assert use_query_decomposition() is True
 
 
-def test_slice_hints_carry_labels():
-    hints = slice_hints([{"label": "1800s", "language": "English"}, {"label": "present"}])
-    assert "1800s (English)" in hints and "present" in hints and "verbatim" in hints
+def test_slice_hints_ask_for_aspects_without_periods():
+    hints = slice_hints([{"label": "1800s", "language": "English"}, {"label": "present"}], "marriage")
+    assert "1800s (English)" in hints and "present" in hints
+    assert "aspects about marriage" in hints and "NOT mention periods" in hints
     assert slice_hints([]) == ""
 
 
@@ -131,4 +132,5 @@ def test_client_posts_query_and_context(monkeypatch):
     assert result is not None and captured["url"] == "http://qd:8080/query_decomposition"
     assert captured["body"]["query"] == MARRIAGE
     assert "1800s" in captured["body"]["context"]["hints"]
+    assert captured["body"]["context"]["partitions"] == ["1800s"]
     assert captured["auth"] == "Bearer tok"
