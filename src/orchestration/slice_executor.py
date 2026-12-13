@@ -54,7 +54,7 @@ class CrossDatasetDiscoveryClient:
         self,
         base_url: str | None = None,
         token: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
         search_mode: str | None = None,
     ):
         configured = base_url or os.getenv(
@@ -68,7 +68,8 @@ class CrossDatasetDiscoveryClient:
                 self.token = bearer_token_from_env(os.getenv("CROSS_DATASET_DISCOVERY_TOKEN"))
             except OIDCTokenError:
                 self.token = os.getenv("CROSS_DATASET_DISCOVERY_TOKEN")
-        self.timeout = timeout
+        # corpus-analysis-search reranks with an LLM and can take ~20-60 s under load.
+        self.timeout = timeout if timeout is not None else float(os.getenv("CROSS_DATASET_DISCOVERY_TIMEOUT") or 60)
         self.search_mode = search_mode or os.getenv("CROSS_DATASET_SEARCH_MODE", "hybrid")
         self._refresh_on_unauthorized = token is None and not os.getenv("CROSS_DATASET_DISCOVERY_TOKEN")
 

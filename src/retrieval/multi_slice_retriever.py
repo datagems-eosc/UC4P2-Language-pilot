@@ -19,6 +19,7 @@ from src.orchestration.slice_executor import (
     build_search_query,
 )
 from src.retrieval.corpora import dataset_ids_for_slice
+from src.retrieval.entry_anchor import anchored_query, passage_metadata, title_matches
 from src.schemas.slice import ComparisonSlice
 
 _SYNTHESIZE = (
@@ -41,6 +42,11 @@ class RetrievedPassage(BaseModel):
     similarity: Optional[float] = None
     search_query: str = ""
     subquestion_id: str = ""
+    entry_id: str = ""
+    title: str = ""
+    edition: str = ""
+    anchored: bool = False
+    related: bool = False
 
 
 def _strip_step_prefix(instruction: str) -> str:
@@ -310,3 +316,144 @@ class CrossDatasetMultiSliceRetriever:
                 else:
                     passages[slice_.slice_id] = result
         return passages, errors, queries
+
+    def retrieve_entries(
+        self,
+        headwords: list[str],
+        slices: list[ComparisonSlice],
+        aspects: list[str],
+        *,
+        entry_queries: list[str] | None = None,
+        related_headwords: list[str] | None = None,
+        related_queries: list[str] | None = None,
+        max_workers: int = 6,
+    ) -> tuple[dict[str, list[RetrievedPassage]], dict[str, str], dict[str, str]]:
+        """Search every aspect in every slice, then keep the subject's own entries first.
+
+        Each slice gets one search for the headword itself (to find the entry) and one
+        per aspect sub-question, made self-contained with the headword. Slice words
+        ("present", "1800s") never enter a query: the slice is the dataset filter.
+        """
+        entry_queries = list(entry_queries or headwords[:1])
+        related_headwords = list(related_headwords or [])
+        jobs: list[dict] = []
+        for slice_ in slices:
+            for index, name in enumerate(entry_queries, start=1):
+                jobs.append({"id": f"{slice_.slice_id}:entry{index}", "slice": slice_, "query": name})
+            for index, name in enumerate(related_queries or [], start=1):
+                jobs.append({"id": f"{slice_.slice_id}:related{index}", "slice": slice_, "query": name})
+            for index, aspect in enumerate(aspects, start=1):
+                jobs.append(
+                    {
+                        "id": f"{slice_.slice_id}:aspect{index}",
+                        "slice": slice_,
+                        "query": anchored_query(aspect, headwords),
+                    }
+                )
+
+        def _run(job: dict) -> tuple[dict, list[RetrievedPassage] | str]:
+            slice_ = job["slice"]
+            dataset_ids = dataset_ids_for_slice(slice_)
+            try:
+                payload = self.client.corpus_analysis_search(job["query"], dataset_ids=dataset_ids)
+                results = [r for r in payload.get("results") or [] if isinstance(r, dict)]
+                if not results:
+                    payload = self.client.search(job["query"], k=self.k * 2, dataset_ids=dataset_ids)
+                    results = [r for r in payload.get("results") or [] if isinstance(r, dict)]
+            except RetrievalAPIError as exc:
+                return job, str(exc)
+            return job, [
+                _entry_passage(
+                    r, slice_, headwords, query=job["query"], job_id=job["id"], related_headwords=related_headwords
+                )
+                for r in results
+            ]
+
+        collected: dict[str, list[RetrievedPassage]] = {s.slice_id: [] for s in slices}
+        errors: dict[str, str] = {}
+        queries: dict[str, list[str]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(jobs) or 1))) as pool:
+            for job, result in pool.map(_run, jobs):
+                slice_id = job["slice"].slice_id
+                queries.setdefault(slice_id, []).append(job["query"])
+                if isinstance(result, str):
+                    errors[job["id"]] = result
+                else:
+                    collected[slice_id].extend(result)
+        budget = max(self.k, min(12, 2 * len(aspects) + 2))
+        passages = {
+            slice_id: select_anchored(items, budget, min_total=self.k) for slice_id, items in collected.items()
+        }
+        return passages, errors, {slice_id: " ; ".join(parts) for slice_id, parts in queries.items()}
+
+
+def _round_robin_by_edition(items: list[RetrievedPassage]) -> list[RetrievedPassage]:
+    """Best passage of each entry first, then the second best of each, and so on.
+
+    One entry per edition for a single subject (Marriage in the 7th and 9th
+    Britannica), one per subject for several (Paris, Berlin, Vienna, Moscow).
+    """
+    groups: dict[str, list[RetrievedPassage]] = {}
+    for item in items:
+        groups.setdefault(item.entry_id or item.title or item.edition or item.dataset_id, []).append(item)
+    ordered: list[RetrievedPassage] = []
+    queues = list(groups.values())
+    while any(queues):
+        for queue in queues:
+            if queue:
+                ordered.append(queue.pop(0))
+    return ordered
+
+
+def select_anchored(
+    items: list[RetrievedPassage],
+    budget: int,
+    *,
+    min_total: int,
+    min_other_score: float = 4.0,
+) -> list[RetrievedPassage]:
+    """Passages from the subject's own entries first (spread over editions), then strong others."""
+    unique = _dedupe_passages(items)
+    by_score = sorted(unique, key=lambda p: p.similarity or 0.0, reverse=True)
+    anchored = _round_robin_by_edition([p for p in by_score if p.anchored])
+    related = _round_robin_by_edition([p for p in by_score if p.related and not p.anchored])
+    others = [p for p in by_score if not p.anchored and not p.related]
+    chosen = anchored[:budget]
+    # Related entries (e.g. Divorce for Marriage) come on top of the budget, never
+    # in place of the subject's own passages.
+    chosen.extend(related[: max(1, budget // 3)])
+    for item in others:
+        if len(chosen) >= budget:
+            break
+        if len(chosen) < min_total or (item.similarity or 0.0) >= min_other_score:
+            chosen.append(item)
+    return chosen
+
+
+def _entry_passage(
+    item: dict,
+    slice_: ComparisonSlice,
+    headwords: list[str],
+    *,
+    query: str,
+    job_id: str,
+    related_headwords: list[str] | None = None,
+) -> RetrievedPassage:
+    meta = passage_metadata(item)
+    text = str(item.get("content") or "")
+    title = meta["title"] or text.split("\n", 1)[0][:80]
+    similarity = item.get("similarity")
+    return RetrievedPassage(
+        slice_id=slice_.slice_id,
+        doc_id=meta["entry_id"] or str(item.get("object_id") or ""),
+        text=text,
+        dataset_id=str(item.get("dataset_id") or ""),
+        similarity=float(similarity) if similarity is not None else None,
+        search_query=query,
+        subquestion_id=job_id,
+        entry_id=meta["entry_id"],
+        title=title,
+        edition=meta["edition"],
+        anchored=title_matches(title, headwords),
+        related=title_matches(title, related_headwords or []),
+    )

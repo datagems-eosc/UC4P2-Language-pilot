@@ -128,11 +128,30 @@ Each comparison slice issues `POST /search/` (and `POST /corpus-analysis-search/
 | Diderot | Encyclopédie | French, historical | `d5c34990-9acf-4349-91d4-924f58565922` |
 | Wiki | Wikipedia | present-day | `1f6fba0c-9aea-4345-b5a3-457c924f9e0c` |
 
-The search string is the decomposed sub-question for that slice (or the knowledge-extension question when that option is on). Extra lemmas and facets are not appended. Auth uses a Keycloak password-grant token (`DG_USERNAME` / `DG_PASSWORD`) unless `CROSS_DATASET_DISCOVERY_TOKEN` is set.
+Retrieval has two modes, chosen with `PILOT_RETRIEVAL_MODE`:
+
+- `entry` (default): entry-anchored aspect retrieval. Nearly all Pilot 2 gold evidence sits in the encyclopedia entry whose headword is the question's subject, once per edition. The pilot asks the LLM for the subject's headwords (English, German and French, because the Wikipedia subset uses German article titles). It then sends one `POST /corpus-analysis-search/` per slice for the headword, plus one per aspect sub-question. Period and slice words are removed from the sub-questions, because the slice is the dataset filter. Results carry `metadata.id`, `title` and `edition`. Each slice keeps passages from the subject's own entries first, alternating between editions (Britannica 7th ed. 1830, 9th ed. 1875), then other passages scored 4 or higher by CDD's reranker. Citations name the entry id and edition.
+- `search`: the earlier behaviour. One `POST /search/` per slice with the decomposed sub-question for that slice.
+
+With `use_extension_questions` on, the pilot always uses `search`. `/corpus-analysis-search/` reranks with an LLM and takes about 20–60 s, so raise `CROSS_DATASET_DISCOVERY_TIMEOUT` (seconds, default 60) when needed.
+
+Auth uses a Keycloak password-grant token (`DG_USERNAME` / `DG_PASSWORD`) unless `CROSS_DATASET_DISCOVERY_TOKEN` is set.
 
 `compute_features` then calls `POST /corpus-analysis-search/` on the same service (UC4P1-style features live in the result `metadata`). Local KWIC/collocations stay on the retrieved passages as a fallback if that call fails.
 
 The final answer is synthesized only from `passages`. `grounded_citations` lists only the passages the answer marks with `[ref_N]`, remumbered from `ref_1`. Unused retrieval hits stay under `passages` / the retrieve step.
+
+## Benchmark evaluation
+
+`scripts/eval_pilot2.py` runs the 36 Pilot 2 benchmark questions (8 main questions and their sub-questions, numbered as in `data/pilot2_evaluation.xlsx`) through the pipeline, using the services in `.env`. It writes `runs/eval/<run_id>.json` and a CSV, including the configuration, git commit, retrieved passages and per-question scores:
+
+- `passage_recall`: share of gold source chunks overlapped by a retrieved passage (a shared 8-token sequence)
+- `entry_recall`: share of gold entry ids among the retrieved entries (`entry` mode only)
+- `judge_score`, `judge_coverage`, `judge_faithfulness`: LLM judge against the gold answer, 1–5. In the human evaluation the judge correlated with human ratings at r = 0.89 and coverage at 0.83. Lexical metrics reached at most 0.48.
+
+```bash
+CROSS_DATASET_DISCOVERY_TIMEOUT=150 .venv/bin/python scripts/eval_pilot2.py --label my-change --compare runs/eval/<earlier>.json
+```
 
 ## Tests
 

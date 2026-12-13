@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 from typing import Any
 
@@ -39,6 +40,7 @@ from src.orchestration.qd_client import (
 )
 from src.orchestration.slice_executor import RetrievalAPIError
 from src.retrieval.corpora import corpus_name_for_id, dataset_ids_for_slice
+from src.retrieval.entry_anchor import aspect_questions, headwords_from_entries, resolve_headwords
 from src.retrieval.multi_slice_retriever import (
     CrossDatasetMultiSliceRetriever,
     MockMultiSliceRetriever,
@@ -50,6 +52,12 @@ from src.schemas.slice import ComparisonSlice, ParsedQueryIntent, parse_query_in
 from src.schemas.state import PipelineState
 
 _log = logging.getLogger(__name__)
+
+
+def retrieval_mode() -> str:
+    """``entry`` (default): entry-anchored aspect retrieval; ``search``: one query per slice."""
+    mode = (os.getenv("PILOT_RETRIEVAL_MODE") or "entry").strip().lower()
+    return mode if mode in {"entry", "search"} else "entry"
 
 
 def _slices_payload(slices: list[ComparisonSlice]) -> list[dict[str, Any]]:
@@ -130,6 +138,19 @@ def _answer_is_grounded(
         if label.lower() in lowered and "no indexed passage" not in lowered and "no retrieved" not in lowered:
             return False
     return True
+
+
+_NO_EVIDENCE = re.compile(
+    r"\b(do(?:es)? not (?:mention|contain|provide|discuss|address|include)|"
+    r"no (?:information|mention|evidence|passage)|not (?:mentioned|covered|addressed) in)\b",
+    re.IGNORECASE,
+)
+
+
+def _states_no_evidence(answer: str) -> bool:
+    """A short answer that says the evidence does not cover the question, and cites nothing."""
+    text = (answer or "").strip()
+    return bool(text) and len(text) < 600 and not _REF.search(text) and bool(_NO_EVIDENCE.search(text))
 
 
 def _mark_used(citations: list[Citation], answer: str) -> list[Citation]:
@@ -312,6 +333,9 @@ class HistoricalQAOrchestrator(dspy.Module):
                     intent.target_concept = concept
                 expansion = dict(remote.get("expansion") or {})
                 state.knowledge_extension = knowledge_extension_payload(expansion)
+                state.knowledge_entries = [
+                    item for item in remote.get("entries") or [] if isinstance(item, dict)
+                ]
                 state.status = "expanded"
                 return state
             except InDatasetDiscoveryError:
@@ -355,6 +379,7 @@ class HistoricalQAOrchestrator(dspy.Module):
                 result = self.qd_client.decompose(
                     state.question,
                     slices=_slices_payload(intent.slices),
+                    concept=intent.target_concept,
                 )
                 state.sub_tasks = instructions_from_result(result)
                 state.decompose_mode = "query-decomposition"
@@ -374,6 +399,37 @@ class HistoricalQAOrchestrator(dspy.Module):
     def retrieve(self, state: PipelineState) -> PipelineState:
         intent = state.intent
         assert intent is not None
+        entry_capable = callable(getattr(self.retriever, "retrieve_entries", None)) and callable(
+            getattr(getattr(self.retriever, "client", None), "corpus_analysis_search", None)
+        )
+        if retrieval_mode() == "entry" and entry_capable and not self.use_extension_questions:
+            headwords, entry_queries, related, related_queries = headwords_from_entries(
+                state.knowledge_entries
+            )
+            if not headwords:
+                headwords = resolve_headwords(state.question, intent.target_concept)
+                entry_queries = headwords[:1]
+            aspects = aspect_questions(
+                list(state.sub_tasks), state.question, [s.label for s in intent.slices]
+            )
+            passages, errors, queries = self.retriever.retrieve_entries(
+                headwords,
+                intent.slices,
+                aspects,
+                entry_queries=entry_queries,
+                related_headwords=related,
+                related_queries=related_queries,
+            )
+            state.passages = {
+                slice_id: [item.model_dump() for item in items] for slice_id, items in passages.items()
+            }
+            state.retrieval_errors = errors
+            state.search_queries = queries
+            state.retrieval_mode = "entry"
+            state.entry_headwords = headwords
+            state.status = "retrieved"
+            return state
+        state.retrieval_mode = "search"
         expansion = dict(state.knowledge_extension)
         variants = _variants(expansion, intent.slices)
         jobs = (
@@ -447,7 +503,7 @@ class HistoricalQAOrchestrator(dspy.Module):
                         slice_label=slice_.label,
                         source_document=str(item.get("doc_id") or ""),
                         dataset_id=dataset_id,
-                        corpus_name=corpus_name_for_id(dataset_id),
+                        corpus_name=str(item.get("edition") or "") or corpus_name_for_id(dataset_id),
                         similarity=float(item["similarity"]) if item.get("similarity") is not None else None,
                         passage_index=index,
                         text_snippet=snippet[:_SNIPPET],
@@ -464,17 +520,24 @@ class HistoricalQAOrchestrator(dspy.Module):
             if not (state.passages.get(slice_.slice_id) or [])
         ]
         answer = _synthesize_text(intent, grouped, citations)
+        state.synthesis_source = "template"
         if getattr(dspy.settings, "lm", None) is not None and citations:
-            try:
-                prediction = dspy.Predict(GroundedSynthesizer)(
-                    question=state.question,
-                    evidence=_evidence_block(citations),
-                )
+            for attempt in range(2):
+                try:
+                    prediction = dspy.Predict(GroundedSynthesizer)(
+                        question=state.question,
+                        evidence=_evidence_block(citations),
+                    )
+                except Exception as exc:  # noqa: BLE001 - transient LLM errors: retry once
+                    _log.warning("synthesis attempt %d failed: %s", attempt + 1, exc)
+                    continue
                 model_answer = str(getattr(prediction, "answer", "") or "").strip()
                 if _answer_is_grounded(model_answer, citations, empty_labels):
-                    answer = model_answer
-            except Exception:
-                pass
+                    answer, state.synthesis_source = model_answer, "llm"
+                elif _states_no_evidence(model_answer):
+                    # An honest "the passages do not say" beats reciting passages.
+                    answer, state.synthesis_source = model_answer, "llm-no-evidence"
+                break
         answer, citations = _publish_cited_only(answer, citations)
         state.output = BenchmarkOutput(
             query_id=state.query_id,

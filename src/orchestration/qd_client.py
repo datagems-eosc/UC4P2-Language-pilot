@@ -40,11 +40,14 @@ def use_query_decomposition() -> bool:
     return use_in_dataset_discovery()
 
 
-def slice_hints(slices: list[dict[str, Any]]) -> str:
-    """Tell the decomposer which comparison slices the retriever will match on.
+def slice_hints(slices: list[dict[str, Any]], concept: str = "") -> str:
+    """Ask for the aspects of the subject, not one sub-question per slice.
 
-    The retriever picks the sub-question for a slice by finding the slice label
-    in it, so each retrieve step must repeat the label verbatim.
+    The pilot searches every aspect in every slice, using the slice only as the
+    dataset filter. Periods or sources inside a sub-question would end up in the
+    search query and pull in off-topic entries (e.g. "present" -> "Gegenwart"), so
+    sub-questions must not name them. Each one must name the subject, because it
+    is searched on its own.
     """
     parts = []
     for item in slices:
@@ -55,10 +58,16 @@ def slice_hints(slices: list[dict[str, Any]]) -> str:
         parts.append(f"{label} ({language})" if language and language.lower() != "unspecified" else label)
     if not parts:
         return ""
+    subject = f" about {concept}" if concept else ""
     return (
-        "Comparison slices: " + "; ".join(parts) + ". Ask one self-contained retrieve "
-        "sub-question per slice that contains the slice label verbatim, then one final "
-        "step comparing them."
+        "The answer is retrieved separately from each of these source periods: "
+        + "; ".join(parts)
+        + f". Break the question into the aspects{subject} it asks about (e.g. definition, "
+        "requirements, history), one retrieve sub-question per aspect, and one per entity when "
+        "the question names several. Each sub-question must name its subject explicitly and must "
+        "NOT mention periods, dates, editions or sources. If the question asks only one thing, "
+        "return it as a single step. If it compares, end with one step comparing the aspects "
+        "across the periods."
     )
 
 
@@ -82,14 +91,22 @@ class QueryDecompositionClient:
         question: str,
         *,
         slices: list[dict[str, Any]] | None = None,
+        concept: str = "",
         strategy: str | None = None,
         llm_model: str | None = None,
     ) -> dict[str, Any]:
         """Return the service's ``result`` object (steps, stages, degraded, …)."""
         payload: dict[str, Any] = {"query": question}
-        hints = slice_hints(slices or [])
-        if hints:
-            payload["context"] = {"hints": hints}
+        hints = slice_hints(slices or [], concept)
+        partitions = [str(item.get("label") or "").strip() for item in slices or []]
+        partitions = [label for label in partitions if label]
+        if hints or partitions:
+            # ``partitions`` (dg-query-decomposition >= 0.3): the pilot runs every
+            # retrieve step once per slice, so the planner splits by aspect instead.
+            payload["context"] = {
+                **({"hints": hints} if hints else {}),
+                **({"partitions": partitions} if partitions else {}),
+            }
         if strategy:
             payload["strategy"] = strategy
         if llm_model:

@@ -30,5 +30,9 @@ class PipelineState(BaseModel):
     passages: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     retrieval_errors: dict[str, str] = Field(default_factory=dict)
     search_queries: dict[str, str] = Field(default_factory=dict)
+    retrieval_mode: str = ""
+    entry_headwords: list[str] = Field(default_factory=list)
+    knowledge_entries: list[dict[str, Any]] = Field(default_factory=list)
+    synthesis_source: str = ""
     feature_metrics: dict[str, Any] = Field(default_factory=dict)
     output: Optional[BenchmarkOutput] = None
